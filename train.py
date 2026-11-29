@@ -9,6 +9,13 @@ import math
 import argparse
 import time
 
+# Quality-Aware 3DGS Module
+try:
+    from quality import QualityController, run_distortion_suite
+except ImportError:
+    QualityController = None
+    run_distortion_suite = None
+
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # ==========================================
@@ -49,18 +56,62 @@ def project_cov3d_to_cov2d(cov3d, view_pos, focal_x, focal_y, W, H):
     return cov2d
 
 # ==========================================
-# 2. SCENE REPRESENTATION (EXPLICIT)
+# 2. SCENE REPRESENTATION & ADAPTIVE BOUNDS
 # ==========================================
+def get_scene_bounds(cameras):
+    """
+    Computes scene bounds adaptively from camera poses.
+    - If cameras point inward (single object), centers Gaussians on the focus point with tight radius (~1.0-1.2).
+    - If cameras move through space (scene / room), spans across the visible camera trajectory.
+    """
+    centers = torch.stack([cam['c2w'][:3, 3] for cam in cameras])
+    scene_center = centers.mean(dim=0)
+    forwards = torch.stack([cam['c2w'][:3, 2] for cam in cameras]) # In OpenCV w2c, forward is +Z in c2w
+    rad = torch.norm(centers - scene_center, dim=-1).mean().item()
+    
+    # Check convergence of camera optical axes
+    focus_pts = centers + forwards * rad
+    focus_center = focus_pts.mean(dim=0)
+    focus_spread = torch.norm(focus_pts - focus_center, dim=-1).mean().item()
+    
+    if focus_spread < rad * 0.4:
+        # Inward-facing Object (e.g. Lego or scanned object): tightly bound around focus point
+        center = focus_center.cpu()
+        extent = min(1.3, max(0.8, rad * 0.35))
+    else:
+        # Complex Scene / Room trajectory (e.g. TUM, desk): span across camera bounds
+        center = scene_center.cpu()
+        extent = max(1.5, rad * 0.8)
+    return center, extent
+
 class GaussianModel(nn.Module):
-    def __init__(self, num_points):
+    def __init__(self, num_points, scene_center=None, scene_extent=1.0):
         super().__init__()
-        # Initialize in a massive [-3, 3] bounding box to guarantee we hit real-world objects 
-        # that aren't perfectly centered at the origin.
-        self.xyz = nn.Parameter(torch.rand(num_points, 3) * 6.0 - 3.0)
+        if num_points == 0:
+            # Empty model for loading from PLY
+            self.xyz = nn.Parameter(torch.empty(0, 3))
+            self.features_dc = nn.Parameter(torch.empty(0, 3))
+            self.scaling = nn.Parameter(torch.empty(0, 3))
+            self.rotation = nn.Parameter(torch.empty(0, 4))
+            self.opacity = nn.Parameter(torch.empty(0, 1))
+            return
+            
+        if scene_center is None:
+            scene_center = torch.zeros(3)
+        elif isinstance(scene_center, torch.Tensor):
+            scene_center = scene_center.detach().cpu().float()
+        elif isinstance(scene_center, np.ndarray):
+            scene_center = torch.tensor(scene_center).float()
+            
+        # Initialize Gaussians tightly distributed inside the visible scene/object bounds
+        rand_offset = (torch.rand(num_points, 3) * 2.0 - 1.0) * float(scene_extent)
+        self.xyz = nn.Parameter(rand_offset + scene_center.view(1, 3))
         self.features_dc = nn.Parameter(torch.rand(num_points, 3)) # RGB
-        self.scaling = nn.Parameter(torch.log(torch.rand(num_points, 3) * 0.1 + 0.01))
+        # Adaptive initial scale based on scene extent and point count (tight discs, not giant balloons)
+        base_scale = max(0.008, min(0.035, float(scene_extent) / (max(num_points, 100) ** (1/3) * 1.5)))
+        self.scaling = nn.Parameter(torch.log(torch.rand(num_points, 3) * base_scale + base_scale * 0.5))
         self.rotation = nn.Parameter(torch.tensor([1.0, 0.0, 0.0, 0.0]).repeat(num_points, 1))
-        self.opacity = nn.Parameter(torch.zeros(num_points, 1))
+        self.opacity = nn.Parameter(torch.zeros(num_points, 1)) # Sigmoid(0) = 0.5
 
     def get_xyz(self): return self.xyz
     def get_features(self): return torch.sigmoid(self.features_dc)
@@ -78,7 +129,7 @@ class GaussianModel(nn.Module):
         f_dc = self.get_features().detach().cpu()[mask].half().float().numpy() 
         opacity = opacities[mask].numpy()
         scale = self.get_scaling().detach().cpu()[mask].numpy()
-        rot = self.rotation.detach().cpu()[mask].numpy()
+        rot = F.normalize(self.rotation.detach().cpu()[mask], dim=-1).numpy()
         
         dtype = [('x', 'f4'), ('y', 'f4'), ('z', 'f4'),
                  ('f_dc_0', 'f4'), ('f_dc_1', 'f4'), ('f_dc_2', 'f4'),
@@ -117,9 +168,10 @@ class GaussianModel(nn.Module):
         
         elements = np.frombuffer(content[header_end:], dtype=dtype)
         
-        # We need to manually set the parameters using the inverse of the activation functions
         self.xyz = nn.Parameter(torch.tensor(np.stack((elements['x'], elements['y'], elements['z']), axis=-1)).float())
-        self.features_dc = nn.Parameter(torch.tensor(np.stack((elements['f_dc_0'], elements['f_dc_1'], elements['f_dc_2']), axis=-1)).float())
+        # Invert sigmoid on colors so render() does not apply sigmoid twice!
+        f_colors = np.clip(np.stack((elements['f_dc_0'], elements['f_dc_1'], elements['f_dc_2']), axis=-1), 1e-4, 1.0 - 1e-4)
+        self.features_dc = nn.Parameter(torch.tensor(-np.log(1.0 / f_colors - 1.0)).float())
         
         # Inverse sigmoid for opacity: -ln(1/y - 1)
         op = np.clip(elements['opacity'], 1e-4, 1.0 - 1e-4)
@@ -127,9 +179,10 @@ class GaussianModel(nn.Module):
         
         # Inverse exp for scaling
         sc = np.clip(np.stack((elements['scale_0'], elements['scale_1'], elements['scale_2']), axis=-1), 1e-4, None)
-        self.scaling = nn.Parameter(torch.tensor(np.log(sc)).float())
+        self.scaling = nn.Parameter(torch.log(torch.tensor(sc).float()))
         
-        self.rotation = nn.Parameter(torch.tensor(np.stack((elements['rot_0'], elements['rot_1'], elements['rot_2'], elements['rot_3']), axis=-1)).float())
+        rot = np.stack((elements['rot_0'], elements['rot_1'], elements['rot_2'], elements['rot_3']), axis=-1)
+        self.rotation = nn.Parameter(torch.tensor(rot).float())
 
         print(f"Loaded optimized point cloud with {num_points} Gaussians from {path}")
 
@@ -274,7 +327,7 @@ def load_dataset(path, target_size=128, white_background=False):
 # ==========================================
 # 5. NOVEL VIEW SYNTHESIS (3D VIDEO)
 # ==========================================
-def render_trajectory(model, cameras, output_dir, num_frames=60):
+def render_trajectory(model, cameras, output_dir, num_frames=60, bg_color=None):
     """Renders a smooth 3D video fly-through for the research paper evaluation."""
     print(f"Rendering 3D Trajectory Video ({num_frames} frames)...")
     video_dir = os.path.join(output_dir, "video_frames")
@@ -290,9 +343,11 @@ def render_trajectory(model, cameras, output_dir, num_frames=60):
     # We want to orbit at the average Z-height of the original cameras
     z_height = centers[:, 2].mean()
     
-    bg_color = torch.tensor([1.0, 1.0, 1.0], device=device)
+    if bg_color is None:
+        bg_color = torch.tensor([0.0, 0.0, 0.0], device=device)
     cam = cameras[0] # Use intrinsic parameters of first camera
     
+    saved_frames = []
     for i in range(num_frames):
         angle = (i / num_frames) * 2 * math.pi
         
@@ -307,8 +362,8 @@ def render_trajectory(model, cameras, output_dir, num_frames=60):
         # Look exactly at the bulldozer (the origin)
         forward = F.normalize(scene_center - c2w[:3, 3], dim=0)
         up_world = torch.tensor([0.0, 0.0, 1.0], device=device)
-        right = F.normalize(torch.cross(forward, up_world), dim=0)
-        down = F.normalize(torch.cross(forward, right), dim=0) # OpenCV Y is down
+        right = F.normalize(torch.linalg.cross(forward, up_world), dim=0)
+        down = F.normalize(torch.linalg.cross(forward, right), dim=0) # OpenCV Y is down
         
         c2w[:3, 0], c2w[:3, 1], c2w[:3, 2] = right, down, forward
         
@@ -318,17 +373,60 @@ def render_trajectory(model, cameras, output_dir, num_frames=60):
         with torch.no_grad():
             rendered = render(test_cam, model, bg_color)
             out_img = (rendered.cpu().permute(1, 2, 0).numpy() * 255).astype(np.uint8)
-            Image.fromarray(out_img).save(os.path.join(video_dir, f"frame_{i:04d}.png"))
-    print(f"Trajectory saved to {video_dir}! You can stitch these into an MP4.")
+            pil_img = Image.fromarray(out_img)
+            pil_img.save(os.path.join(video_dir, f"frame_{i:04d}.png"))
+            saved_frames.append(pil_img)
+            
+    gif_path = os.path.join(output_dir, "flythrough.gif")
+    if len(saved_frames) > 0:
+        saved_frames[0].save(
+            gif_path,
+            format='GIF',
+            append_images=saved_frames[1:],
+            save_all=True,
+            duration=50,
+            loop=0
+        )
+    print(f"Trajectory saved to {video_dir}!")
+    print(f"Animated GIF generated: {gif_path}")
+
+def save_checkpoint(path, model, optimizer, scheduler, iteration, quality_controller=None):
+    checkpoint = {
+        'iteration': iteration,
+        'model_state': model.state_dict(),
+        'optimizer_state': optimizer.state_dict(),
+        'scheduler_state': scheduler.state_dict(),
+    }
+    if quality_controller is not None:
+        checkpoint['quality_controller_state'] = quality_controller.state_dict()
+    torch.save(checkpoint, path)
+    print(f"Checkpoint saved to {path} at iteration {iteration}")
 
 # ==========================================
 # 6. MAIN TRAINING LOOP
 # ==========================================
 def main(args):
     os.makedirs(args.output_dir, exist_ok=True)
-    cameras = load_dataset(args.dataset_path, args.resolution, args.white_background)
     
-    model = GaussianModel(args.num_points).to(device)
+    # Auto-scale intervals smartly based on the chosen total iterations
+    if args.quality_interval >= args.iterations:
+        args.quality_interval = max(50, args.iterations // 4)
+    if args.quality_min_iterations is None:
+        args.quality_min_iterations = max(args.quality_interval, int(args.iterations * 0.35))
+    if args.save_freq > args.iterations:
+        args.save_freq = max(50, args.iterations // 2)
+        
+    device_name = torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'
+    print(f"\n========================================================")
+    print(f"[DEVICE] Main 3DGS Pipeline: {device.type.upper()} ({device_name})")
+    if args.quality_aware:
+        print(f"[DEVICE] Quality Assessment Module: CPU (Zero VRAM impact)")
+    print(f"========================================================\n")
+    cameras = load_dataset(args.dataset_path, args.resolution, args.white_background)
+    scene_center, scene_extent = get_scene_bounds(cameras)
+    print(f"[BOUNDS] Estimated Scene Center: {scene_center.cpu().numpy().round(2)}, Extent Radius: {scene_extent:.2f}")
+    
+    model = GaussianModel(args.num_points, scene_center=scene_center, scene_extent=scene_extent).to(device)
     optimizer = torch.optim.Adam([
         {'params': [model.xyz], 'lr': 1.6e-4},
         {'params': [model.features_dc], 'lr': 0.0025},
@@ -347,17 +445,51 @@ def main(args):
     )
     
     # Mixed Precision Scaler for VRAM savings
-    scaler = torch.cuda.amp.GradScaler()
+    scaler = torch.amp.GradScaler('cuda', enabled=(device.type == 'cuda'))
     
     bg_color = torch.tensor([1.0, 1.0, 1.0] if args.white_background else [0.0, 0.0, 0.0], device=device)
     
+    # Initialize Quality Controller if requested
+    quality_controller = None
+    if args.quality_aware:
+        if QualityController is None:
+            print("[WARNING] Quality module not found. Falling back to standard baseline training.")
+        else:
+            print(f"[QUALITY] Initializing Quality-Aware Adaptive Controller (check interval: {args.quality_interval}, threshold: {args.quality_threshold})...")
+            quality_controller = QualityController(
+                cameras=cameras,
+                render_fn=render,
+                bg_color=bg_color,
+                output_dir=args.output_dir,
+                quality_interval=args.quality_interval,
+                quality_threshold=args.quality_threshold,
+                quality_min_improvement=args.quality_min_improvement,
+                quality_patience=args.quality_patience,
+                quality_min_iterations=args.quality_min_iterations,
+                quality_max_iterations=args.iterations,
+                quality_resolution=args.quality_resolution,
+                quality_views=args.quality_views,
+            )
+            
+    start_iter = 0
+    if args.resume_checkpoint and os.path.exists(args.resume_checkpoint):
+        checkpoint = torch.load(args.resume_checkpoint, map_location=device, weights_only=False)
+        model.load_state_dict(checkpoint['model_state'])
+        optimizer.load_state_dict(checkpoint['optimizer_state'])
+        scheduler.load_state_dict(checkpoint['scheduler_state'])
+        start_iter = checkpoint['iteration'] + 1
+        if quality_controller is not None and 'quality_controller_state' in checkpoint:
+            quality_controller.load_state_dict(checkpoint['quality_controller_state'])
+        print(f"Resumed from checkpoint: {args.resume_checkpoint} at iteration {start_iter}")
+
     best_loss = float('inf')
     best_img_path = None
     
-    print(f"Starting training for {args.iterations} iterations...")
+    print(f"Starting training from iteration {start_iter} for {args.iterations} iterations...")
     start_time = time.time()
     
-    for i in range(args.iterations):
+    stopped_early = False
+    for i in range(start_iter, args.iterations):
         optimizer.zero_grad()
         
         cam = cameras[np.random.randint(0, len(cameras))]
@@ -370,10 +502,31 @@ def main(args):
         scaler.update()
         scheduler.step()
         
+        # Adaptive Quality Evaluation
+        if quality_controller is not None:
+            quality_controller.record_loss(i, loss.item())
+            if quality_controller.should_check(i):
+                decision = quality_controller.step(i, model, loss.item())
+                if decision.startswith("EARLY_STOP"):
+                    print(f"\n[QUALITY CONTROLLER] Early stopping triggered: {decision} at iteration {i}!")
+                    # Save a final progress render at early stopping point
+                    with torch.no_grad():
+                        fixed_cam = cameras[0]
+                        eval_img = render(fixed_cam, model, bg_color)
+                        out_img = (eval_img.detach().cpu().permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+                        save_path = os.path.join(args.output_dir, f"render_{i}.png")
+                        Image.fromarray(out_img).save(save_path)
+                    if args.save_checkpoint:
+                        ckpt_path = os.path.join(args.output_dir, "checkpoint.pt")
+                        save_checkpoint(ckpt_path, model, optimizer, scheduler, i, quality_controller)
+                    stopped_early = True
+                    break
+        
         if i % 10 == 0:
-            if i > 0:
+            if i > start_iter:
                 elapsed = time.time() - start_time
-                eta_seconds = (elapsed / i) * (args.iterations - i)
+                completed_iters = i - start_iter
+                eta_seconds = (elapsed / completed_iters) * (args.iterations - i)
                 eta_str = f"{int(eta_seconds // 60)}m {int(eta_seconds % 60)}s"
             else:
                 eta_str = "Calculating..."
@@ -389,25 +542,69 @@ def main(args):
                 save_path = os.path.join(args.output_dir, f"render_{i}.png")
                 Image.fromarray(out_img).save(save_path)
                 print(f"Saved progress image: {save_path}")
+            if args.save_checkpoint:
+                ckpt_path = os.path.join(args.output_dir, "checkpoint.pt")
+                save_checkpoint(ckpt_path, model, optimizer, scheduler, i, quality_controller)
             
-    print("Training complete!")
+    total_time = time.time() - start_time
+    print(f"Training {'completed early' if stopped_early else 'finished'} in {total_time:.2f}s!")
+    
     ply_path = os.path.join(args.output_dir, "optimized_scene.ply")
     model.save_ply(ply_path)
     
+    if quality_controller is not None:
+        quality_controller.finish(total_time)
+        
+    if args.run_distortions and run_distortion_suite is not None:
+        run_distortion_suite(
+            model=model,
+            cameras=cameras,
+            render_fn=render,
+            bg_color=bg_color,
+            output_dir=os.path.join(args.output_dir, "distortion_benchmark"),
+            num_views=args.quality_views,
+            resolution=args.quality_resolution
+        )
+    
     if args.render_video:
-        render_trajectory(model, cameras, args.output_dir, num_frames=args.video_frames)
+        render_trajectory(model, cameras, args.output_dir, num_frames=args.video_frames, bg_color=bg_color)
+
+def str2bool(v):
+    if isinstance(v, bool):
+        return v
+    if v.lower() in ('yes', 'true', 't', 'y', '1'):
+        return True
+    elif v.lower() in ('no', 'false', 'f', 'n', '0'):
+        return False
+    else:
+        raise argparse.ArgumentTypeError('Boolean value expected.')
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Hardware-Agnostic PyTorch 3DGS")
-    parser.add_argument("--dataset_path", type=str, required=True, help="Path to dataset (e.g. datasets/tiny_dataset)")
+    parser = argparse.ArgumentParser(description="Hardware-Agnostic PyTorch 3DGS (Quality-Aware Adaptive)")
+    parser.add_argument("--dataset_path", type=str, default="datasets/lego", help="Path to dataset (default: datasets/lego)")
     parser.add_argument("--output_dir", type=str, default="outputs/experiment_1", help="Where to save renders")
-    parser.add_argument("--iterations", type=int, default=300, help="Number of training iterations")
-    parser.add_argument("--num_points", type=int, default=1000, help="Number of 3D Gaussians")
+    parser.add_argument("--iterations", type=int, default=10000, help="Number of training iterations")
+    parser.add_argument("--num_points", type=int, default=5000, help="Number of 3D Gaussians")
     parser.add_argument("--resolution", type=int, default=128, help="Resolution to train at (lower is faster)")
-    parser.add_argument("--save_freq", type=int, default=50, help="Save a training snapshot every X iterations")
-    parser.add_argument("--render_video", action="store_true", help="Generate a 360-degree flythrough video at the end")
+    parser.add_argument("--save_freq", type=int, default=1000, help="Save a training snapshot every X iterations")
+    parser.add_argument("--render_video", type=str2bool, nargs='?', const=True, default=True, help="Generate 360 flythrough video and GIF at end (default: True)")
     parser.add_argument("--video_frames", type=int, default=60, help="Number of frames in the 360-degree video")
-    parser.add_argument("--white_background", action="store_true", help="Train on a white background instead of black (for datasets with alpha channels)")
+    parser.add_argument("--white_background", action="store_true", help="Train on a white background instead of black")
+    
+    # Checkpointing arguments
+    parser.add_argument("--save_checkpoint", type=str2bool, nargs='?', const=True, default=True, help="Save checkpoint.pt automatically (default: True)")
+    parser.add_argument("--resume_checkpoint", type=str, default=None, help="Path to checkpoint.pt to resume training from")
+    
+    # Quality-Aware Controller arguments (enabled by default with smart tuning)
+    parser.add_argument("--quality_aware", type=str2bool, nargs='?', const=True, default=True, help="Enable Quality-Aware Controller (default: True, pass false for baseline)")
+    parser.add_argument("--quality_interval", type=int, default=1000, help="Evaluate quality every N iterations (default: 1000)")
+    parser.add_argument("--quality_threshold", type=float, default=8.0, help="NRQS convergence threshold (0-10) for early stopping")
+    parser.add_argument("--quality_min_improvement", type=float, default=0.03, help="Minimum NRQS improvement to avoid stagnation")
+    parser.add_argument("--quality_patience", type=int, default=4, help="Consecutive stagnation checks before early stopping")
+    parser.add_argument("--quality_min_iterations", type=int, default=15000, help="Minimum iterations before early stopping can trigger (default: auto 35% of iterations)")
+    parser.add_argument("--quality_resolution", type=int, default=128, help="Resolution for diagnostic quality renders")
+    parser.add_argument("--quality_views", type=int, default=6, help="Number of deterministic diagnostic camera views")
+    parser.add_argument("--run_distortions", action="store_true", help="Run controlled distortion benchmark after training")
     
     args = parser.parse_args()
     main(args)

@@ -15,6 +15,10 @@ env/
 # OS Files
 .DS_Store
 Thumbs.db
+.gemini/
+
+# Temporary / Scratch
+*.tmp
 
 # Compiled Binaries and Builds
 build/

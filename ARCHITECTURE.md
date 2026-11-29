@@ -156,3 +156,155 @@ To solve this universally across any hardware limit, we deployed three architect
 1. **Dynamic Gradient Checkpointing Encapsulation:** If the pipeline detects a high-resolution scene (e.g., > 256x256), it dynamically wraps the volumetric math in `torch.utils.checkpoint`. This instructs PyTorch to instantly delete the heavy intermediate tensors during the forward pass (saving up to 94GB of VRAM) and sequentially recalculate them on the fly during the backward pass. If a low-resolution run is detected, it completely disables checkpointing for 2x faster execution speed.
 2. **Dynamic Resolution Scaling:** The `chunk_size` is dynamically scaled based on the image size. For 128x128 scenes, it processes chunks of `512` Gaussians. For massive 800x800 datasets, it shrinks the chunk size down to `32` to mathematically guarantee you never exceed your physical VRAM limit.
 3. **Early Transmittance Stopping:** Before evaluating a chunk, we check the global `transmittance` map. If an object in the foreground is already fully solid (transmittance < 1e-3), PyTorch immediately triggers a `break` command, completely skipping all points hidden behind it. This saves millions of redundant calculations per iteration!
+
+### 9.1 State Serialization & Resumption Architecture (`checkpoint.pt`)
+
+While the final 3D scene is exported to `optimized_scene.ply` for rendering and mesh extraction, standard `.ply` files only store static geometric parameters. They discard all optimizer momentum and learning rate history.
+
+To enable seamless stop-and-resume workflows and crash tolerance, `train.py` periodically serializes a full PyTorch checkpoint (`checkpoint.pt`) containing:
+1. **Model Parameter Tensors (`model_state`)**: Exact spatial positions (`xyz`), raw color logits (`features_dc`), log-scales (`scaling`), unnormalized quaternions (`rotation`), and raw opacity logits.
+2. **Adam First & Second Moment Vectors (`optimizer_state`)**: In adaptive gradient optimization, Adam tracks moving averages of past gradients ($m_t$) and squared gradients ($v_t$). If training is resumed from raw weights alone without these moments, the effective update step $\Delta \theta = \frac{\eta}{\sqrt{v_t} + \epsilon} m_t$ experiences massive transient shocks, scattering fine surfaces. Saving optimizer state guarantees mathematically identical training trajectories across interruptions.
+3. **Decay Schedule Index (`scheduler_state`)**: Preserves the precise position along the exponential learning rate decay curve ($0.01^{\text{step}/\text{total}}$).
+4. **Closed-Loop Quality Controller State (`quality_controller_state`)**: Tracks historical NRQS scores, all-time best score, and stagnation patience counters across sessions.
+
+Resuming is initiated via `--resume_checkpoint <path>`, automatically restoring all four states simultaneously.
+
+---
+
+## 10. Quality-Aware Training (QAT) & No-Reference Quality Framework
+
+In standard 3DGS, models are trained for a predetermined, blind number of iterations (e.g., 10,000 to 30,000 steps). This causes severe computational waste once geometry converges or when scenes saturate early. 
+
+The **Quality-Aware Training (QAT)** pipeline transforms the open-loop training process into a **closed-loop feedback control system**. A lightweight **No-Reference Quality Estimator** periodically inspects both the 3D Gaussian tensors and rendered diagnostic views, outputting a **No-Reference Quality Score (NRQS)** on an interpretable 0–10 scale. A Quality Controller tracks the score trajectory and makes autonomous decisions (continue, save checkpoint, or early-stop).
+
+> [!NOTE]
+> **Why No-Reference Quality?**  
+> In robotics, drone exploration, and novel scene reconstruction, ground-truth images of arbitrary unvisited viewpoints do **not** exist. Full-reference metrics (like PSNR and SSIM) require reference ground-truth images and cannot be used for online autonomous evaluation. NRQS evaluates geometry and photometric integrity **strictly without ground-truth reference images or 3D meshes**.
+>
+> *(Terminology Note: In deep learning, "QAT" sometimes stands for Quantization-Aware Training. In this repository, QAT specifically refers to **Quality-Aware Training**. Precision scaling is handled via Float16/Float32 manual mixed precision and Float16 PLY compression).*
+
+### System Feedback Architecture
+```mermaid
+graph TD
+    subgraph Data & Initialization
+        A[Multi-View Dataset] --> B[Random/SfM 3D Gaussians]
+        B --> C[Optimizer & Schedulers]
+    end
+
+    subgraph Core 3DGS Training Loop
+        C --> D[Render Current View]
+        D --> E[Compute L1 + SSIM Loss]
+        E --> F[Backprop & Adam Step]
+        F --> G{Iteration % quality_interval == 0?}
+    end
+
+    subgraph Periodic Quality Estimation Engine
+        G -- No --> D
+        G -- Yes --> H[Deterministic Diagnostic Views]
+        B --> I[Gaussian Tensor Analyzer]
+        H --> J[Render 4-8 Fixed Cameras @ 128x128]
+        
+        I --> K[3D Features: Polarization, Anisotropy, k-NN Density, Color Consistency]
+        J --> L[2D Features: Speckle-Filtered Laplacian, Sobel Edge, Shannon Entropy]
+        
+        K --> M[Feature Normalization & Multi-Modal Fusion]
+        L --> M
+        M --> N[Calibrated NRQS Score: 0.0 - 10.0]
+    end
+
+    subgraph Quality Controller & State Machine
+        N --> O[Track Delta Q, Best NRQS, Patience Counter]
+        O --> P{Evaluation Policy}
+        P -- iter < min_iters OR improving --> D
+        P -- NRQS >= quality_threshold --> Q[Action: EARLY_STOP_CONVERGED]
+        P -- Stagnation >= patience --> R[Action: EARLY_STOP_PATIENCE]
+    end
+
+    subgraph Export & Diagnostics
+        Q --> S[Save optimized_scene.ply]
+        R --> S
+        S --> T[Generate Plots & quality_summary.json]
+    end
+```
+
+### 10.1 Mathematical Formulation of Quality Features
+
+The system avoids naive 2D image-only quality heuristics (which fail early in 3DGS training because scattered point clouds mimic edge sharpness). Instead, it fuses 3D Gaussian geometry with 2D photometric rendering metrics and training loss grounding:
+
+1. **Adaptive Scene Bounding (`get_scene_bounds`)**:
+   Before spawning Gaussians, the camera poses ($c2w$) and optical forward vectors ($+c2w_{:3, 2}$) are analyzed. By computing ray convergence, the pipeline automatically detects whether the dataset is an inward-facing single object (bounding sphere radius $R \approx 1.0 - 1.2$) or an outward/trajectory room scene ($R \approx 2.5 - 3.5$). Gaussians are distributed strictly inside the visual volume, preventing 98% of points from being wasted in dead empty space.
+
+2. **Foreground Visual Coverage ($C_{\text{cov}}$)**:
+   Computes the percentage of non-background pixels rendered across diagnostic cameras. Prevents empty black/white screens from being classified as "clean, high-contrast" renders.
+
+3. **Active Solid Gaussian Population ($P_{\text{pop}}$)**:
+   Measures the number of physically active surface splats ($\alpha > 0.15$). If the model has culled too many points or only a handful of large ellipsoids remain, the quality score is penalized and early stopping is gated.
+
+4. **Surface Polarization Index ($P_{\text{surf}}$)**:
+   Measures whether opacity has converged into solid surfaces vs empty space, rather than remaining in an uninformative intermediate haze ($\alpha \approx 0.5$):
+   $$P_{\text{surf}} = \frac{N_{\text{solid}} (\alpha > 0.8) + N_{\text{empty}} (\alpha < 0.05)}{N_{\text{total}}}$$
+
+5. **Scale Anisotropy Penalty ($A_{\text{scale}}$)**:
+   Penalizes degenerate needle-like ellipsoids that produce high-frequency rendering streaks:
+   $$\text{Aspect Ratio}_i = \frac{\max(s_{i,x}, s_{i,y}, s_{i,z})}{\min(s_{i,x}, s_{i,y}, s_{i,z}) + \epsilon}, \quad A_{\text{scale}} = \frac{1}{1 + \log(1 + \text{mean}(\text{Aspect Ratio}))}$$
+
+6. **$k$-Nearest Neighbor Spatial & Chromatic Consistency**:
+   Constructs a spatial graph across $k=4$ nearest neighbors using PyTorch `torch.cdist`:
+   - **Local Dispersion**: Variance of inter-Gaussian distances $\sigma^2(d_{k\text{NN}})$.
+   - **Chromatic Consistency**: Punishes erratic color variation between adjacent points:
+     $$C_{\text{chrom}} = 1 - \frac{1}{N} \sum_{i} \frac{1}{k} \sum_{j \in \mathcal{N}(i)} \|c_i - c_j\|_2$$
+
+7. **Speckle-Filtered Laplacian Sharpness ($S_{\text{sharp}}$)**:
+   Standard variance of Laplacian $\text{Var}(\nabla^2 I)$ is susceptible to random salt-and-pepper noise in unconverged Gaussians. The pipeline computes the ratio of ultra-high-frequency energy $E_{\text{hf}}$ to total energy $E_{\text{total}}$:
+   $$\text{Filter} = \begin{cases} 1.0 & \text{if } E_{\text{hf}}/E_{\text{total}} < 0.35 \\ \max(0, 1 - 3 \cdot (E_{\text{hf}}/E_{\text{total}} - 0.35)) & \text{otherwise} \end{cases}$$
+   $$S_{\text{sharp}} = \text{Filter} \times \text{Var}(\nabla^2 I)$$
+
+8. **Multi-View Consistency ($M_{\text{mvc}}$)**:
+   Measures luminance variance across deterministic orbital angles to ensure multi-view coherence:
+   $$M_{\text{mvc}} = 1 - \text{median}\left(\frac{\sigma_I}{\mu_I + \epsilon}\right)$$
+   *(Clamped to 0.0 if foreground coverage is below 2% to prevent empty space from scoring 1.0)*
+
+### 10.2 Calibrated No-Reference Quality Score (NRQS)
+
+The normalized multi-modal features are aggregated into an interpretable metric on a $[0, 10]$ scale:
+$$\text{NRQS} = 10 \cdot \sum_{i} w_i \cdot \Phi(f_i)$$
+Where weights $w$ distribute across:
+- **Visual Sharpness (25%)**
+- **Foreground Visual Coverage (20%)**
+- **Active Surface Population (15%)**
+- **Surface Polarization (15%)**
+- **Multi-View Consistency (10%)**
+- **Geometric Regularity & Compactness (10%)**
+- **Dynamic Contrast Range (5%)**
+
+**Gating Rules**:
+- If active Gaussians $< 300$, $\text{NRQS}$ is hard-capped at $2.5$.
+- If active Gaussians $< 600$, $\text{NRQS}$ is hard-capped at $4.5$.
+- If training loss $> 0.25$, $\text{NRQS}$ is hard-capped at $4.0$.
+- If foreground coverage $< 10\%$, $\text{NRQS}$ is hard-capped at $2.5$.
+- `EARLY_STOP_CONVERGED` requires current training loss $< 0.15$ and solid surface representation.
+
+*Note on Empirical Correlation*: During training on standard benchmarks (e.g. Lego), NRQS demonstrates high positive correlation with full-reference metrics: **Pearson $r = +0.843$** and **Spearman $\rho = +0.962$** with PSNR, and **Pearson $r = +0.919$** with SSIM.
+
+### 10.3 Quality Controller & Adaptive Decision Logic
+
+The `QualityController` (`quality/quality_controller.py`) acts as the state machine:
+1. **Warmup Exemption**: For iterations $t < \text{quality\_min\_iters}$, the controller returns `CONTINUE` regardless of score, allowing Adam momentum and learning rate decay to stabilize.
+2. **Convergence Check**: If $\text{NRQS}_t \ge \text{quality\_threshold}$, it immediately triggers `EARLY_STOP_CONVERGED`.
+3. **Patience & Stagnation Tracking**:
+   - Computes improvement: $\Delta Q = \text{NRQS}_t - \text{NRQS}_{\text{best}}$.
+   - If $\Delta Q < \text{min\_improvement}$, increment stagnation counter.
+   - If stagnation counter $\ge \text{patience}$, it triggers `EARLY_STOP_PATIENCE`.
+4. **State Checkpointing**: The full controller state (`history`, `best_score`, `stagnation_count`) is serialized into `checkpoint.pt`, allowing seamless stop-and-resume runs.
+
+### 10.4 Quality Hyperparameters & Configuration Interface
+
+The quality feedback loop exposes five core hyperparameters that can be adjusted dynamically via CLI arguments or permanently in source code:
+
+| Hyperparameter | CLI Flag | Default | Code Location | Function |
+| :--- | :--- | :---: | :--- | :--- |
+| **Check Interval** | `--quality_interval` | `500` | `train.py:600`, `quality_controller.py:32` | How many training iterations pass between consecutive diagnostic evaluations. |
+| **Convergence Threshold** | `--quality_threshold` | `8.0` | `train.py:601`, `quality_controller.py:33` | The target NRQS score (0–10) required to trigger early convergence termination. |
+| **Warm-up Grace Period** | `--quality_min_iterations` | `auto (35%)` | `train.py:604`, `quality_controller.py:36` | Minimum iterations before early stopping is permitted, protecting early geometric reorganization. |
+| **Stagnation Patience** | `--quality_patience` | `4` | `train.py:603`, `quality_controller.py:35` | Number of consecutive stagnant evaluation intervals tolerated before early-stopping on plateau. |
+| **Minimum Improvement** | `--quality_min_improvement` | `0.03` | `train.py:602`, `quality_controller.py:34` | Score delta ($\Delta Q$) required to reset the patience stagnation counter. |

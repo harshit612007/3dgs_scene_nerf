@@ -59,3 +59,13 @@ Together, these optimizations can reduce the storage payload by **50% to 65%**, 
 1. **Explicit Geometry for Collision Detection**: Because 3DGS is just a collection of 3D ellipsoids (Gaussians), a robot can easily query the spatial density of the scene. You can extract a traditional mesh or voxel grid directly from the Gaussian centers (`xyz`) and their scales, allowing the RL agent to perform real-time collision detection. NeRFs require expensive ray-marching just to find surfaces.
 2. **High-Speed Simulation**: To train RL agents using visual feedback, the environment must be rendered thousands of times per second. 3DGS can render novel views at >100 FPS, making it viable for rapid RL simulation in synthetic environments.
 3. **Memory Constrained Systems**: The storage optimizations applied above ensure that the resulting `.ply` maps can be loaded directly onto the limited VRAM of mobile robotic compute units (e.g., NVIDIA Jetson Orin) without causing Out-of-Memory (OOM) crashes.
+
+---
+
+## 4. Quality-Aware Training (QAT) & No-Reference Quality Control
+
+In autonomous robotic exploration, robots must build 3D Gaussian maps on the fly without knowing ahead of time how many training iterations are required or having ground-truth images of the unvisited environment:
+
+- **Quality-Aware Training (QAT)**: Closed-loop control that checks reconstruction quality periodically and autonomously stops training when geometry converges or reaches diminishing returns.
+- **No-Reference Quality Score (NRQS)**: Evaluates geometric and visual coherence (polarization, scale anisotropy, $k$-NN dispersion, speckle-filtered sharpness, multi-view consistency) **strictly without reference ground-truth images or meshes**.
+- For full details and implementation, see [ARCHITECTURE.md](ARCHITECTURE.md) and [README.md](README.md).
