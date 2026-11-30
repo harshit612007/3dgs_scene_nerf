@@ -585,7 +585,7 @@ if __name__ == "__main__":
     parser.add_argument("--output_dir", type=str, default="outputs/experiment_1", help="Where to save renders")
     parser.add_argument("--iterations", type=int, default=10000, help="Number of training iterations")
     parser.add_argument("--num_points", type=int, default=5000, help="Number of 3D Gaussians")
-    parser.add_argument("--resolution", type=int, default=128, help="Resolution to train at (lower is faster)")
+    parser.add_argument("--resolution", "--res", "-r", dest="resolution", type=int, default=128, help="Resolution to train at (lower is faster, e.g. 128, 256, 400, 800)")
     parser.add_argument("--save_freq", type=int, default=1000, help="Save a training snapshot every X iterations")
     parser.add_argument("--render_video", type=str2bool, nargs='?', const=True, default=True, help="Generate 360 flythrough video and GIF at end (default: True)")
     parser.add_argument("--video_frames", type=int, default=60, help="Number of frames in the 360-degree video")
