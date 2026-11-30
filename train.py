@@ -581,7 +581,7 @@ def str2bool(v):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Hardware-Agnostic PyTorch 3DGS (Quality-Aware Adaptive)")
-    parser.add_argument("--dataset_path", type=str, default="datasets/lego", help="Path to dataset (default: datasets/lego)")
+    parser.add_argument("--dataset_path", "--input", "--input_path", "--input_dir", "-s", "--source_path", dest="dataset_path", type=str, default="datasets/lego", help="Path to dataset folder containing transforms_train.json (default: datasets/lego)")
     parser.add_argument("--output_dir", type=str, default="outputs/experiment_1", help="Where to save renders")
     parser.add_argument("--iterations", type=int, default=10000, help="Number of training iterations")
     parser.add_argument("--num_points", type=int, default=5000, help="Number of 3D Gaussians")

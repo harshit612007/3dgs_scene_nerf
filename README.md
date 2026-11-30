@@ -204,7 +204,7 @@ If you want to permanently change the default thresholds so you do not have to t
 
 | Argument | Type | Default | Description |
 | :--- | :---: | :---: | :--- |
-| `--dataset_path` | `str` | `datasets/lego` | Path to dataset containing `transforms_train.json` |
+| `--dataset_path` / `--input` / `-s` | `str` | `datasets/lego` | Path to dataset containing `transforms_train.json` (or `transforms.json`) |
 | `--output_dir` | `str` | `outputs/experiment_1` | Directory where logs, checkpoints, PLY, and plots are saved |
 | `--iterations` | `int` | `10000` | Maximum iteration budget |
 | `--num_points` | `int` | `5000` | Number of fixed-capacity 3D Gaussians |
