@@ -170,6 +170,7 @@ class QualityController:
             self.previous_quality = current_quality
             
             # 5. Evaluate Early Stopping Decision Logic
+            active_cnt = g_features.get("active_gaussians", 0)
             min_pts = min(200, int(g_features.get("total_gaussians", 1000) * 0.25))
             if iteration < self.quality_min_iterations:
                 decision = "CONTINUE"

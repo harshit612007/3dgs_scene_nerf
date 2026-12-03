@@ -60,10 +60,18 @@ def project_cov3d_to_cov2d(cov3d, view_pos, focal_x, focal_y, W, H):
 # ==========================================
 def get_scene_bounds(cameras):
     """
-    Computes scene bounds adaptively from camera poses.
+    Computes scene bounds adaptively from camera poses (or dataset scene_bounds metadata).
+    - If dataset provides explicit scene_bounds (e.g. Mip-NeRF 360), uses those bounds directly.
     - If cameras point inward (single object), centers Gaussians on the focus point with tight radius (~1.0-1.2).
     - If cameras move through space (scene / room), spans across the visible camera trajectory.
     """
+    scene_meta = cameras[0].get('scene_meta', {}) if cameras else {}
+    if 'scene_bounds' in scene_meta and scene_meta['scene_bounds'] is not None:
+        sb = scene_meta['scene_bounds']
+        center = torch.tensor(sb['center'], dtype=torch.float32)
+        extent = float(sb['extent'])
+        return center, extent
+
     centers = torch.stack([cam['c2w'][:3, 3] for cam in cameras])
     scene_center = centers.mean(dim=0)
     forwards = torch.stack([cam['c2w'][:3, 2] for cam in cameras]) # In OpenCV w2c, forward is +Z in c2w
@@ -85,7 +93,7 @@ def get_scene_bounds(cameras):
     return center, extent
 
 class GaussianModel(nn.Module):
-    def __init__(self, num_points, scene_center=None, scene_extent=1.0):
+    def __init__(self, num_points, scene_center=None, scene_extent=1.0, sparse_points_path=None):
         super().__init__()
         if num_points == 0:
             # Empty model for loading from PLY
@@ -94,6 +102,42 @@ class GaussianModel(nn.Module):
             self.scaling = nn.Parameter(torch.empty(0, 3))
             self.rotation = nn.Parameter(torch.empty(0, 4))
             self.opacity = nn.Parameter(torch.empty(0, 1))
+            return
+
+        if sparse_points_path is not None and os.path.exists(sparse_points_path):
+            # Dataset-specific COLMAP/SfM initialization (e.g. Mip-NeRF 360 room)
+            data = np.load(sparse_points_path)
+            pts_xyz = data['xyz'].astype(np.float32)
+            pts_rgb = data['rgb'].astype(np.float32)
+            rng = np.random.default_rng(42)
+            if len(pts_xyz) >= num_points:
+                idx = rng.choice(len(pts_xyz), size=num_points, replace=False)
+                sampled_xyz = pts_xyz[idx]
+                sampled_rgb = pts_rgb[idx]
+            else:
+                idx = rng.choice(len(pts_xyz), size=num_points, replace=True)
+                sampled_xyz = pts_xyz[idx] + rng.normal(0.0, 0.02, size=(num_points, 3)).astype(np.float32)
+                sampled_rgb = pts_rgb[idx]
+
+            self.xyz = nn.Parameter(torch.from_numpy(sampled_xyz).float())
+            rgb_clipped = np.clip(sampled_rgb, 1e-3, 1.0 - 1e-3)
+            self.features_dc = nn.Parameter(torch.from_numpy(-np.log(1.0 / rgb_clipped - 1.0)).float())
+
+            # Adaptive initial scale from local 3-NN SfM spacing
+            try:
+                from scipy.spatial import cKDTree
+                k_nn = min(4, len(sampled_xyz))
+                dists, _ = cKDTree(sampled_xyz).query(sampled_xyz, k=k_nn)
+                nn_dist = np.mean(dists[:, 1:], axis=1) if k_nn > 1 else np.full(num_points, 0.05)
+                init_scale = np.clip(nn_dist * 0.6, 0.015, 0.25).astype(np.float32)
+                self.scaling = nn.Parameter(torch.log(torch.from_numpy(np.repeat(init_scale[:, None], 3, axis=1)).float()))
+            except Exception:
+                base_scale = max(0.02, min(0.15, float(scene_extent) / (max(num_points, 100) ** (1/3) * 1.5)))
+                self.scaling = nn.Parameter(torch.log(torch.rand(num_points, 3) * base_scale + base_scale * 0.5))
+
+            self.rotation = nn.Parameter(torch.tensor([1.0, 0.0, 0.0, 0.0]).repeat(num_points, 1))
+            self.opacity = nn.Parameter(torch.zeros(num_points, 1)) # Sigmoid(0) = 0.5
+            print(f"[INIT] Initialized {num_points} Gaussians from SfM sparse cloud ({len(pts_xyz)} pts)")
             return
             
         if scene_center is None:
@@ -211,13 +255,19 @@ def render(camera_info, model: GaussianModel, bg_color):
     v = (view_pos[:, 1] * fy / z) + cy
     uv = torch.stack([u, v], dim=1)
     
-    screen_mask = (u > -W) & (u < 2*W) & (v > -H) & (v < 2*H)
-    if screen_mask.sum() == 0: return bg_color.view(3, 1, 1).expand(3, H, W) + (model.get_xyz()[0,0] * 0.0) # Dummy grad link
-        
-    view_pos, uv, color, scale, rot, opacity, z = view_pos[screen_mask], uv[screen_mask], color[screen_mask], scale[screen_mask], rot[screen_mask], opacity[screen_mask], z[screen_mask]
-    
     cov3d = compute_cov3d(scale, rot)
     cov2d = project_cov3d_to_cov2d(cov3d, view_pos, fx, fy, W, H)
+
+    # Exact 4-sigma screen overlap culling (since dist2 >= 16.0 is masked to 0.0)
+    rx = 4.0 * torch.sqrt(torch.clamp(cov2d[:, 0, 0], min=1e-5)) + 1.0
+    ry = 4.0 * torch.sqrt(torch.clamp(cov2d[:, 1, 1], min=1e-5)) + 1.0
+    screen_mask = (u + rx >= 0) & (u - rx < W) & (v + ry >= 0) & (v - ry < H)
+    if screen_mask.sum() == 0: return bg_color.view(3, 1, 1).expand(3, H, W) + (model.get_xyz()[0,0] * 0.0) # Dummy grad link
+        
+    view_pos, uv, cov2d, color, opacity, z = (
+        view_pos[screen_mask], uv[screen_mask], cov2d[screen_mask],
+        color[screen_mask], opacity[screen_mask], z[screen_mask]
+    )
     
     det = torch.clamp(cov2d[:, 0, 0] * cov2d[:, 1, 1] - cov2d[:, 0, 1] * cov2d[:, 1, 0], min=1e-5)
     
@@ -235,9 +285,9 @@ def render(camera_info, model: GaussianModel, bg_color):
     out_color = torch.zeros((H, W, 3), device=device, dtype=torch.float32)
     transmittance = torch.ones((H, W, 1), device=device, dtype=torch.float32)
     
-    # Since you are running on an A100 with 96GB VRAM, we can maximize speed by pushing 
-    # massive chunks of 1024 Gaussians at once without worrying about memory crashes.
-    chunk_size = 1024
+    # Scale chunk size and use gradient checkpointing above 160x160 so 8GB GPUs don't OOM with 10k+ points
+    high_res = (H * W) > (160 * 160)
+    chunk_size = 512 if high_res else 1024
     
     def compute_chunk(mu, inv_cov, op, c, trans):
         # Fully Vectorized In-Place Math
@@ -268,8 +318,13 @@ def render(camera_info, model: GaussianModel, bg_color):
         op_chunk = opacity[i:end].half()
         c_chunk = color[i:end].half()
         
-        # No checkpointing! Max raw speed on 96GB A100.
-        color_update, trans_update = compute_chunk(mu_chunk, inv_cov_chunk, op_chunk, c_chunk, transmittance)
+        if high_res and torch.is_grad_enabled():
+            color_update, trans_update = torch.utils.checkpoint.checkpoint(
+                compute_chunk, mu_chunk, inv_cov_chunk, op_chunk, c_chunk, transmittance,
+                use_reentrant=False
+            )
+        else:
+            color_update, trans_update = compute_chunk(mu_chunk, inv_cov_chunk, op_chunk, c_chunk, transmittance)
         
         out_color = out_color + color_update
         transmittance = transmittance * trans_update
@@ -316,19 +371,124 @@ def load_dataset(path, target_size=128, white_background=False):
         c2w = torch.tensor(frame['transform_matrix']).float()
         c2w[:, 1:3] *= -1 # Coordinate system fix
         
-        fx = (.5 * orig_W / np.tan(.5 * meta.get('camera_angle_x', math.pi/2.0))) * (new_W / orig_W)
+        if 'fl_x' in meta and meta.get('w', 0) > 0:
+            scale_x = new_W / float(meta['w'])
+            scale_y = new_H / float(meta.get('h', orig_H))
+            fx = float(meta['fl_x']) * scale_x
+            fy = float(meta.get('fl_y', meta['fl_x'])) * scale_y
+            cx = float(meta.get('cx', meta['w'] / 2.0)) * scale_x
+            cy = float(meta.get('cy', meta.get('h', orig_H) / 2.0)) * scale_y
+        else:
+            fx = (.5 * orig_W / np.tan(.5 * meta.get('camera_angle_x', math.pi/2.0))) * (new_W / orig_W)
+            fy = fx
+            cx = new_W / 2.0
+            cy = new_H / 2.0
         cameras.append({
             'w2c': torch.linalg.inv(c2w).to(device), 'width': new_W, 'height': new_H,
-            'fx': fx, 'fy': fx, 'cx': new_W / 2.0, 'cy': new_H / 2.0,
+            'fx': fx, 'fy': fy, 'cx': cx, 'cy': cy,
             'gt_image': img_tensor.to(device).permute(2, 0, 1), 'c2w': c2w.to(device)
         })
+    if len(cameras) > 0 and ('dataset_type' in meta or 'scene_bounds' in meta or 'sparse_points_path' in meta):
+        sparse_rel = meta.get('sparse_points_path', None)
+        cameras[0]['scene_meta'] = {
+            'dataset_type': meta.get('dataset_type', None),
+            'scene_bounds': meta.get('scene_bounds', None),
+            'sparse_points_path': os.path.join(path, sparse_rel) if sparse_rel else None,
+        }
     return cameras
 
 # ==========================================
 # 5. NOVEL VIEW SYNTHESIS (3D VIDEO)
 # ==========================================
+def _render_room_trajectory(model, cameras, output_dir, num_frames=60, bg_color=None):
+    """Renders a smooth novel-view indoor trajectory interpolated along the longest contiguous camera path."""
+    print(f"Rendering Room Novel-View Trajectory ({num_frames} frames)...")
+    video_dir = os.path.join(output_dir, "video_frames")
+    os.makedirs(video_dir, exist_ok=True)
+    if bg_color is None:
+        bg_color = torch.tensor([0.0, 0.0, 0.0], device=device)
+
+    centers = torch.stack([cam['c2w'][:3, 3] for cam in cameras]).cpu().numpy()
+    if len(cameras) > 2:
+        steps = np.linalg.norm(np.diff(centers, axis=0), axis=1)
+        med_step = float(np.median(steps)) if len(steps) > 0 else 1.0
+        jump_thresh = max(1.0, 3.5 * med_step)
+        breaks = np.where(steps > jump_thresh)[0]
+        bounds = [-1] + breaks.tolist() + [len(cameras) - 1]
+        best_start, best_end = 0, len(cameras) - 1
+        best_len = 0
+        for b0, b1 in zip(bounds[:-1], bounds[1:]):
+            seg_start = b0 + 1
+            seg_end = b1
+            if (seg_end - seg_start + 1) > best_len:
+                best_len = seg_end - seg_start + 1
+                best_start, best_end = seg_start, seg_end
+        arc_cams = cameras[best_start:best_end + 1]
+    else:
+        arc_cams = cameras
+
+    M = len(arc_cams)
+    arc_pos = torch.stack([c['c2w'][:3, 3] for c in arc_cams]).cpu().numpy()
+    arc_fwd = torch.stack([c['c2w'][:3, 2] for c in arc_cams]).cpu().numpy()
+    arc_up = torch.stack([-c['c2w'][:3, 1] for c in arc_cams]).cpu().numpy()
+
+    cam0 = cameras[0]
+    saved_frames = []
+    for i in range(num_frames):
+        # Smooth continuous position in [0, M-1]
+        u = (i / max(1, num_frames - 1)) * (M - 1)
+        idx0 = min(int(math.floor(u)), M - 1)
+        idx1 = min(idx0 + 1, M - 1)
+        alpha = u - idx0
+
+        # Local smoothed interpolation across neighboring poses for jitter-free novel views
+        pos = (1.0 - alpha) * arc_pos[idx0] + alpha * arc_pos[idx1]
+        fwd = (1.0 - alpha) * arc_fwd[idx0] + alpha * arc_fwd[idx1]
+        up = (1.0 - alpha) * arc_up[idx0] + alpha * arc_up[idx1]
+
+        fwd_t = F.normalize(torch.tensor(fwd, dtype=torch.float32, device=device), dim=0)
+        up_t = F.normalize(torch.tensor(up, dtype=torch.float32, device=device), dim=0)
+        right_t = F.normalize(torch.linalg.cross(fwd_t, up_t), dim=0)
+        down_t = F.normalize(torch.linalg.cross(fwd_t, right_t), dim=0)
+
+        c2w = torch.eye(4, device=device)
+        c2w[:3, 0] = right_t
+        c2w[:3, 1] = down_t
+        c2w[:3, 2] = fwd_t
+        c2w[:3, 3] = torch.tensor(pos, dtype=torch.float32, device=device)
+
+        test_cam = cam0.copy()
+        test_cam['w2c'] = torch.linalg.inv(c2w)
+        test_cam['c2w'] = c2w
+
+        with torch.no_grad():
+            rendered = render(test_cam, model, bg_color)
+            out_img = (torch.clamp(rendered, 0.0, 1.0).cpu().permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+            pil_img = Image.fromarray(out_img)
+            pil_img.save(os.path.join(video_dir, f"frame_{i:04d}.png"))
+            saved_frames.append(pil_img)
+
+    gif_path = os.path.join(output_dir, "flythrough.gif")
+    if len(saved_frames) > 0:
+        saved_frames[0].save(
+            gif_path,
+            format='GIF',
+            append_images=saved_frames[1:],
+            save_all=True,
+            duration=60,
+            loop=0
+        )
+    print(f"Room trajectory saved to {video_dir} ({len(saved_frames)} frames)!")
+    print(f"Animated GIF generated: {gif_path}")
+
+
 def render_trajectory(model, cameras, output_dir, num_frames=60, bg_color=None):
     """Renders a smooth 3D video fly-through for the research paper evaluation."""
+    scene_meta = cameras[0].get('scene_meta', {}) if cameras else {}
+    if scene_meta.get('dataset_type') == 'mipnerf360':
+        _render_room_trajectory(model, cameras, output_dir, num_frames=num_frames, bg_color=bg_color)
+        return
+
     print(f"Rendering 3D Trajectory Video ({num_frames} frames)...")
     video_dir = os.path.join(output_dir, "video_frames")
     os.makedirs(video_dir, exist_ok=True)
@@ -426,7 +586,13 @@ def main(args):
     scene_center, scene_extent = get_scene_bounds(cameras)
     print(f"[BOUNDS] Estimated Scene Center: {scene_center.cpu().numpy().round(2)}, Extent Radius: {scene_extent:.2f}")
     
-    model = GaussianModel(args.num_points, scene_center=scene_center, scene_extent=scene_extent).to(device)
+    sparse_points_path = cameras[0].get('scene_meta', {}).get('sparse_points_path') if cameras else None
+    model = GaussianModel(
+        args.num_points,
+        scene_center=scene_center,
+        scene_extent=scene_extent,
+        sparse_points_path=sparse_points_path
+    ).to(device)
     optimizer = torch.optim.Adam([
         {'params': [model.xyz], 'lr': 1.6e-4},
         {'params': [model.features_dc], 'lr': 0.0025},
@@ -547,6 +713,9 @@ def main(args):
                 save_checkpoint(ckpt_path, model, optimizer, scheduler, i, quality_controller)
             
     total_time = time.time() - start_time
+    if device.type == 'cuda':
+        peak_vram_gb = torch.cuda.max_memory_allocated() / 1e9
+        print(f"[VRAM] Peak GPU memory allocated: {peak_vram_gb:.2f} GB")
     print(f"Training {'completed early' if stopped_early else 'finished'} in {total_time:.2f}s!")
     
     ply_path = os.path.join(args.output_dir, "optimized_scene.ply")
